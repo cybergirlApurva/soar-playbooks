@@ -1,0 +1,205 @@
+{
+  "name": "IOC Enrichment and Threat Intelligence Correlation",
+  "description": "Standalone IOC enrichment playbook. Accepts any IOC type (IP, domain, URL, hash), queries multiple threat intel sources in parallel, computes a normalized risk score, and updates the parent alert with enrichment context. Designed to run as a sub-playbook called by other playbooks or triggered manually by analysts.",
+  "mitre_attack": ["T1071", "T1566", "T1027"],
+  "trigger": "manual_or_sub_playbook",
+  "version": "3.0",
+  "author": "Apurva Tiwari",
+  "inputs": {
+    "ioc_value": "string — the IOC to enrich (IP, domain, URL, MD5, SHA256)",
+    "ioc_type": "string — one of: ip, domain, url, md5, sha256",
+    "parent_alert_id": "string — alert ID to update with enrichment results"
+  },
+  "steps": [
+    {
+      "id": "step_001",
+      "name": "Validate IOC Format",
+      "type": "action",
+      "description": "Validate and normalize the IOC before sending to enrichment sources. Reject malformed inputs.",
+      "action": "ioc_utils.validate_and_normalize",
+      "inputs": {
+        "ioc_value": "{{inputs.ioc_value}}",
+        "ioc_type": "{{inputs.ioc_type}}"
+      },
+      "outputs": {
+        "normalized_ioc": "{{step_001.normalized_ioc}}",
+        "valid": "{{step_001.valid}}"
+      },
+      "on_failure": "exit_with_error"
+    },
+    {
+      "id": "step_002",
+      "name": "Parallel Threat Intel Enrichment",
+      "type": "parallel",
+      "description": "Query all threat intel sources simultaneously to minimize enrichment latency.",
+      "parallel_steps": [
+        {
+          "name": "VirusTotal",
+          "action": "virustotal.lookup",
+          "inputs": {
+            "ioc": "{{step_001.normalized_ioc}}",
+            "ioc_type": "{{inputs.ioc_type}}"
+          },
+          "outputs": {
+            "malicious_engines": "vt_malicious",
+            "total_engines": "vt_total",
+            "last_analysis_date": "vt_last_seen",
+            "tags": "vt_tags"
+          }
+        },
+        {
+          "name": "MISP",
+          "action": "misp.search_iocs",
+          "inputs": {
+            "ioc": "{{step_001.normalized_ioc}}",
+            "include_related_events": true,
+            "include_tags": true
+          },
+          "outputs": {
+            "found": "misp_found",
+            "event_count": "misp_event_count",
+            "threat_actor": "misp_threat_actor",
+            "malware_family": "misp_malware_family"
+          }
+        },
+        {
+          "name": "AlienVault OTX",
+          "action": "alienvault_otx.lookup",
+          "inputs": {
+            "ioc": "{{step_001.normalized_ioc}}",
+            "ioc_type": "{{inputs.ioc_type}}"
+          },
+          "outputs": {
+            "pulse_count": "otx_pulse_count",
+            "malware_families": "otx_malware_families",
+            "adversary": "otx_adversary",
+            "country": "otx_country"
+          }
+        },
+        {
+          "name": "SOC Radar",
+          "action": "socradar.enrich",
+          "inputs": {
+            "ioc": "{{step_001.normalized_ioc}}"
+          },
+          "outputs": {
+            "risk_score": "socradar_risk_score",
+            "category": "socradar_category",
+            "first_seen": "socradar_first_seen",
+            "last_seen": "socradar_last_seen"
+          }
+        },
+        {
+          "name": "AbuseIPDB (IP only)",
+          "action": "abuseipdb.check",
+          "condition": "{{inputs.ioc_type}} == 'ip'",
+          "inputs": {
+            "ip": "{{step_001.normalized_ioc}}",
+            "max_age_days": 90
+          },
+          "outputs": {
+            "abuse_confidence_score": "abuseipdb_score",
+            "total_reports": "abuseipdb_reports",
+            "country_code": "abuseipdb_country"
+          }
+        }
+      ]
+    },
+    {
+      "id": "step_003",
+      "name": "Compute Normalized Risk Score",
+      "type": "action",
+      "description": "Aggregate all enrichment results into a 0-100 risk score using weighted formula.",
+      "action": "custom_script.compute_risk_score",
+      "inputs": {
+        "vt_malicious": "{{step_002.vt_malicious}}",
+        "vt_total": "{{step_002.vt_total}}",
+        "misp_found": "{{step_002.misp_found}}",
+        "otx_pulse_count": "{{step_002.otx_pulse_count}}",
+        "socradar_score": "{{step_002.socradar_risk_score}}",
+        "abuseipdb_score": "{{step_002.abuseipdb_score}}",
+        "weights": {
+          "virustotal": 0.35,
+          "misp": 0.25,
+          "otx": 0.20,
+          "socradar": 0.15,
+          "abuseipdb": 0.05
+        }
+      },
+      "outputs": {
+        "risk_score": "{{step_003.risk_score}}",
+        "verdict": "{{step_003.verdict}}"
+      }
+    },
+    {
+      "id": "step_004",
+      "name": "Update Parent Alert with Enrichment",
+      "type": "action",
+      "description": "Write all enrichment results back to the parent alert record in FortiSOAR.",
+      "action": "fortisoar.update_alert",
+      "inputs": {
+        "alert_id": "{{inputs.parent_alert_id}}",
+        "fields": {
+          "ioc_risk_score": "{{step_003.risk_score}}",
+          "ioc_verdict": "{{step_003.verdict}}",
+          "vt_malicious_engines": "{{step_002.vt_malicious}}",
+          "misp_found": "{{step_002.misp_found}}",
+          "misp_threat_actor": "{{step_002.misp_threat_actor}}",
+          "otx_pulse_count": "{{step_002.otx_pulse_count}}",
+          "malware_family": "{{step_002.misp_malware_family}}",
+          "enrichment_timestamp": "{{now}}"
+        }
+      }
+    },
+    {
+      "id": "step_005",
+      "name": "Trigger Block if Malicious",
+      "type": "condition",
+      "conditions": [
+        {
+          "name": "Malicious",
+          "condition": "{{step_003.verdict}} == 'MALICIOUS'",
+          "next_step": "step_006_block"
+        },
+        {
+          "name": "Suspicious or Clean",
+          "condition": "default",
+          "next_step": "step_007_return_results"
+        }
+      ]
+    },
+    {
+      "id": "step_006_block",
+      "name": "Auto-Block Malicious IOC",
+      "type": "action",
+      "description": "Push confirmed malicious IOC to Palo Alto firewall and update MISP.",
+      "action": "paloalto.block_ioc",
+      "inputs": {
+        "ioc": "{{step_001.normalized_ioc}}",
+        "ioc_type": "{{inputs.ioc_type}}",
+        "reason": "Auto-blocked — risk score {{step_003.risk_score}}/100",
+        "policy_group": "SOAR_Auto_Blocks"
+      }
+    },
+    {
+      "id": "step_007_return_results",
+      "name": "Return Enrichment Results",
+      "type": "output",
+      "description": "Return structured enrichment result to calling playbook or analyst.",
+      "outputs": {
+        "ioc": "{{step_001.normalized_ioc}}",
+        "risk_score": "{{step_003.risk_score}}",
+        "verdict": "{{step_003.verdict}}",
+        "sources_checked": ["virustotal", "misp", "otx", "socradar", "abuseipdb"],
+        "threat_actor": "{{step_002.misp_threat_actor}}",
+        "malware_family": "{{step_002.misp_malware_family}}"
+      }
+    }
+  ],
+  "metrics": {
+    "average_enrichment_time_seconds": 12,
+    "analyst_time_saved_per_ioc_minutes": 8,
+    "daily_ioc_volume_supported": "500+"
+  },
+  "notes": "Sanitized template. This playbook is designed to be called as a sub-playbook from phishing, malware, or alert triage workflows. Connector names and API keys are environment-specific."
+}

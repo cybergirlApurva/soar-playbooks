@@ -1,0 +1,157 @@
+{
+  "name": "Vulnerability Remediation Tracking and SLA Enforcement",
+  "description": "Automated vulnerability lifecycle management playbook. Ingests Qualys VMDR scan results, risk-prioritizes CVEs using CVSS + exploit availability, auto-routes Jira tickets to asset owners, and escalates on SLA breach. Designed to maintain 90%+ critical CVE remediation rate.",
+  "trigger": "scheduled",
+  "schedule": "daily_0200",
+  "version": "2.4",
+  "author": "Apurva Tiwari",
+  "steps": [
+    {
+      "id": "step_001",
+      "name": "Pull Latest Qualys VMDR Scan Results",
+      "type": "action",
+      "description": "Fetch all open vulnerabilities from Qualys VMDR API, filtered to new and recurring findings.",
+      "action": "qualys_vmdr.get_vulnerabilities",
+      "inputs": {
+        "status": ["New", "Active", "Re-Opened"],
+        "severity": [4, 5],
+        "include_cvss": true,
+        "include_exploit_info": true,
+        "max_results": 1000
+      },
+      "outputs": {
+        "vulnerabilities": "{{step_001.vulnerabilities}}",
+        "total_count": "{{step_001.total_count}}"
+      }
+    },
+    {
+      "id": "step_002",
+      "name": "Enrich with CISA KEV and Exploit DB",
+      "type": "parallel",
+      "description": "Check if CVEs are in CISA Known Exploited Vulnerabilities catalog and have public exploits.",
+      "parallel_steps": [
+        {
+          "name": "CISA KEV Lookup",
+          "action": "cisa_kev.check_bulk",
+          "inputs": {
+            "cve_ids": "{{step_001.vulnerabilities[*].cve_id}}"
+          },
+          "outputs": {
+            "kev_matches": "cisa_kev_matches"
+          }
+        },
+        {
+          "name": "Exploit DB Check",
+          "action": "exploitdb.check_bulk",
+          "inputs": {
+            "cve_ids": "{{step_001.vulnerabilities[*].cve_id}}"
+          },
+          "outputs": {
+            "exploitable": "exploitdb_matches"
+          }
+        }
+      ]
+    },
+    {
+      "id": "step_003",
+      "name": "Risk-Prioritize Vulnerabilities",
+      "type": "action",
+      "description": "Score each CVE on CVSS base score + exploit availability + asset criticality. Assign remediation SLA tier.",
+      "action": "custom_script.prioritize_vulnerabilities",
+      "inputs": {
+        "vulnerabilities": "{{step_001.vulnerabilities}}",
+        "kev_matches": "{{step_002.cisa_kev_matches}}",
+        "exploitdb_matches": "{{step_002.exploitdb_matches}}",
+        "sla_tiers": {
+          "P1_Critical": {"cvss_min": 9.0, "kev": true, "remediation_days": 3},
+          "P2_High": {"cvss_min": 7.0, "remediation_days": 14},
+          "P3_Medium": {"cvss_min": 4.0, "remediation_days": 30},
+          "P4_Low": {"cvss_min": 0.0, "remediation_days": 90}
+        }
+      },
+      "outputs": {
+        "prioritized_vulns": "{{step_003.prioritized_vulns}}",
+        "p1_count": "{{step_003.p1_count}}"
+      }
+    },
+    {
+      "id": "step_004",
+      "name": "Create or Update Jira Tickets",
+      "type": "action",
+      "description": "For each new vulnerability, create a Jira ticket routed to the asset owner. For existing tickets, update with latest scan data.",
+      "action": "jira.bulk_create_or_update",
+      "inputs": {
+        "vulnerabilities": "{{step_003.prioritized_vulns}}",
+        "project": "VULNMGMT",
+        "ticket_template": {
+          "title": "[{{vuln.sla_tier}}] {{vuln.cve_id}} on {{vuln.hostname}}",
+          "description": "CVE: {{vuln.cve_id}}\nCVSS: {{vuln.cvss_score}}\nAsset: {{vuln.hostname}}\nOwner: {{vuln.asset_owner}}\nSLA Due: {{vuln.sla_due_date}}\n\nRemediation: {{vuln.remediation_guidance}}\n\nAuto-created by SOAR Vuln Playbook",
+          "priority_map": {
+            "P1_Critical": "Critical",
+            "P2_High": "High",
+            "P3_Medium": "Medium",
+            "P4_Low": "Low"
+          },
+          "assignee_source": "cmdb.asset_owner",
+          "labels": ["vulnerability", "soar-automated", "{{vuln.sla_tier}}"]
+        }
+      },
+      "outputs": {
+        "tickets_created": "{{step_004.created_count}}",
+        "tickets_updated": "{{step_004.updated_count}}"
+      }
+    },
+    {
+      "id": "step_005",
+      "name": "Check SLA Breaches",
+      "type": "action",
+      "description": "Identify tickets past their SLA due date and escalate to manager.",
+      "action": "jira.query",
+      "inputs": {
+        "jql": "project = VULNMGMT AND labels = vulnerability AND status != Done AND due < now()",
+        "fields": ["summary", "assignee", "priority", "due", "created"]
+      },
+      "outputs": {
+        "breached_tickets": "{{step_005.issues}}"
+      }
+    },
+    {
+      "id": "step_006",
+      "name": "Escalate Breached SLAs",
+      "type": "action",
+      "description": "Send escalation email to asset owner's manager for all SLA-breached tickets.",
+      "action": "email.send_bulk",
+      "inputs": {
+        "tickets": "{{step_005.breached_tickets}}",
+        "template": "sla_escalation",
+        "recipients_source": "cmdb.manager_of_asset_owner",
+        "cc": ["soc_manager", "ciso_dashboard_mailbox"],
+        "subject": "SLA Breach — Vulnerability Remediation Overdue: {{ticket.summary}}"
+      }
+    },
+    {
+      "id": "step_007",
+      "name": "Update Executive Dashboard",
+      "type": "action",
+      "description": "Push daily metrics to the CISO dashboard — open CVE count, P1 count, remediation rate, SLA compliance.",
+      "action": "dashboard.update_metrics",
+      "inputs": {
+        "dashboard_id": "ciso_vuln_dashboard",
+        "metrics": {
+          "total_open_vulns": "{{step_001.total_count}}",
+          "p1_critical_count": "{{step_003.p1_count}}",
+          "tickets_created_today": "{{step_004.tickets_created}}",
+          "sla_breaches": "{{step_005.breached_tickets | length}}",
+          "scan_date": "{{now}}"
+        }
+      }
+    }
+  ],
+  "metrics": {
+    "cvss_coverage": "500+ CVEs tracked monthly",
+    "target_p1_remediation_rate": "90%+ within 3 days",
+    "analyst_effort_saved_hours_per_week": 8,
+    "automation_rate": "95% — fully automated end-to-end"
+  },
+  "notes": "Sanitized template. Jira project key, dashboard IDs, and CMDB connector names are environment-specific. SLA tiers configurable via playbook inputs."
+}

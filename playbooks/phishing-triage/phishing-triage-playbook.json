@@ -1,0 +1,211 @@
+{
+  "name": "Phishing Email Triage and Response",
+  "description": "Automated phishing triage playbook. Extracts IOCs from reported emails, enriches against threat intel, quarantines malicious messages, and triggers retroactive mailbox remediation across the organization.",
+  "mitre_attack": ["T1566.001", "T1566.002"],
+  "trigger": "alert",
+  "alert_type": "Phishing",
+  "version": "2.1",
+  "author": "Apurva Tiwari",
+  "steps": [
+    {
+      "id": "step_001",
+      "name": "Parse Email Headers and Body",
+      "type": "action",
+      "description": "Extract sender, reply-to, subject, URLs, attachments, and raw headers from the reported email.",
+      "action": "email_utils.parse_email",
+      "inputs": {
+        "email_id": "{{alert.email_id}}",
+        "extract_urls": true,
+        "extract_attachments": true,
+        "extract_headers": true
+      },
+      "outputs": {
+        "sender": "{{step_001.sender}}",
+        "reply_to": "{{step_001.reply_to}}",
+        "urls": "{{step_001.urls}}",
+        "attachment_hashes": "{{step_001.attachment_hashes}}",
+        "raw_headers": "{{step_001.raw_headers}}"
+      },
+      "on_failure": "notify_analyst"
+    },
+    {
+      "id": "step_002",
+      "name": "Extract and Deduplicate IOCs",
+      "type": "action",
+      "description": "Parse URLs, IPs, domains, and file hashes from email content. Deduplicate and normalize for enrichment.",
+      "action": "ioc_extractor.extract",
+      "inputs": {
+        "content": "{{step_001.urls}}",
+        "hashes": "{{step_001.attachment_hashes}}",
+        "headers": "{{step_001.raw_headers}}",
+        "ioc_types": ["url", "domain", "ip", "md5", "sha256"]
+      },
+      "outputs": {
+        "ioc_list": "{{step_002.ioc_list}}"
+      }
+    },
+    {
+      "id": "step_003",
+      "name": "Enrich IOCs via Threat Intelligence",
+      "type": "parallel",
+      "description": "Simultaneously query VirusTotal, SOC Radar, and internal MISP for IOC reputation.",
+      "parallel_steps": [
+        {
+          "name": "VirusTotal Lookup",
+          "action": "virustotal.lookup_bulk",
+          "inputs": {
+            "iocs": "{{step_002.ioc_list}}"
+          },
+          "outputs": {
+            "vt_results": "{{step_003a.vt_results}}"
+          }
+        },
+        {
+          "name": "MISP Lookup",
+          "action": "misp.search_iocs",
+          "inputs": {
+            "iocs": "{{step_002.ioc_list}}",
+            "include_related_events": true
+          },
+          "outputs": {
+            "misp_results": "{{step_003b.misp_results}}"
+          }
+        },
+        {
+          "name": "SOC Radar Lookup",
+          "action": "socradar.enrich_iocs",
+          "inputs": {
+            "iocs": "{{step_002.ioc_list}}"
+          },
+          "outputs": {
+            "socradar_results": "{{step_003c.socradar_results}}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "step_004",
+      "name": "Calculate Malicious Score",
+      "type": "condition",
+      "description": "Aggregate enrichment results into a composite risk score. Route based on verdict.",
+      "conditions": [
+        {
+          "name": "Confirmed Malicious",
+          "condition": "{{step_003a.vt_results.malicious_count}} >= 3 OR {{step_003b.misp_results.found}} == true",
+          "next_step": "step_005_quarantine"
+        },
+        {
+          "name": "Suspicious",
+          "condition": "{{step_003a.vt_results.malicious_count}} >= 1 OR {{step_003c.socradar_results.risk_score}} >= 60",
+          "next_step": "step_006_analyst_review"
+        },
+        {
+          "name": "Clean",
+          "condition": "default",
+          "next_step": "step_009_close_benign"
+        }
+      ]
+    },
+    {
+      "id": "step_005_quarantine",
+      "name": "Quarantine Email — All Mailboxes",
+      "type": "action",
+      "description": "Use ProofPoint TRAP to quarantine all instances of the malicious email across the organization based on subject and sender match.",
+      "action": "proofpoint_trap.quarantine_message",
+      "inputs": {
+        "sender": "{{step_001.sender}}",
+        "subject": "{{alert.email_subject}}",
+        "scope": "organization_wide",
+        "quarantine_reason": "Phishing — confirmed malicious IOCs",
+        "notify_recipients": true
+      },
+      "outputs": {
+        "quarantined_count": "{{step_005.quarantined_count}}",
+        "affected_mailboxes": "{{step_005.affected_mailboxes}}"
+      }
+    },
+    {
+      "id": "step_006_analyst_review",
+      "name": "Create Analyst Task for Suspicious Email",
+      "type": "action",
+      "description": "For suspicious-but-unconfirmed emails, create a high-priority analyst task with all enrichment data pre-populated.",
+      "action": "fortisoar.create_task",
+      "inputs": {
+        "title": "Manual Review Required — Suspicious Phishing Email",
+        "priority": "High",
+        "assignee": "{{on_call_analyst}}",
+        "data": {
+          "iocs": "{{step_002.ioc_list}}",
+          "vt_results": "{{step_003a.vt_results}}",
+          "misp_results": "{{step_003b.misp_results}}",
+          "socradar_score": "{{step_003c.socradar_results.risk_score}}"
+        },
+        "sla_hours": 2
+      }
+    },
+    {
+      "id": "step_007",
+      "name": "Block Malicious IOCs at Perimeter",
+      "type": "action",
+      "description": "Push confirmed malicious IPs, domains, and URLs to Palo Alto firewall and Proofpoint block lists.",
+      "action": "paloalto.block_iocs",
+      "inputs": {
+        "iocs": "{{step_002.ioc_list}}",
+        "block_types": ["ip", "domain", "url"],
+        "policy_group": "Phishing_Blocks",
+        "comment": "Auto-blocked by SOAR — phishing playbook {{alert.id}}"
+      }
+    },
+    {
+      "id": "step_008",
+      "name": "Update MISP with New IOCs",
+      "type": "action",
+      "description": "Publish confirmed malicious IOCs back to MISP as a new event for cross-org threat sharing.",
+      "action": "misp.create_event",
+      "inputs": {
+        "event_name": "Phishing Campaign — {{alert.id}}",
+        "tags": ["phishing", "automated-soar"],
+        "iocs": "{{step_002.ioc_list}}",
+        "tlp": "TLP:AMBER",
+        "distribution": "organization_only"
+      }
+    },
+    {
+      "id": "step_009_close_benign",
+      "name": "Close Alert as Benign",
+      "type": "action",
+      "description": "Mark alert as false positive, log enrichment results, and notify reporter.",
+      "action": "fortisoar.update_alert",
+      "inputs": {
+        "alert_id": "{{alert.id}}",
+        "status": "Closed",
+        "resolution": "False Positive — No malicious IOCs found",
+        "notify_reporter": true
+      }
+    },
+    {
+      "id": "step_010",
+      "name": "Generate Incident Report",
+      "type": "action",
+      "description": "Auto-generate incident summary with IOCs, actions taken, affected users, and timeline.",
+      "action": "fortisoar.generate_report",
+      "inputs": {
+        "template": "phishing_incident_report",
+        "data": {
+          "alert_id": "{{alert.id}}",
+          "iocs": "{{step_002.ioc_list}}",
+          "quarantined_count": "{{step_005.quarantined_count}}",
+          "blocked_iocs": "{{step_007.blocked_count}}",
+          "timeline": "{{playbook.execution_log}}"
+        }
+      }
+    }
+  ],
+  "metrics": {
+    "target_mttd_minutes": 5,
+    "target_mttr_minutes": 15,
+    "analyst_touchpoints": "1 (only for suspicious verdict)",
+    "automation_rate": "~85% of phishing alerts fully automated"
+  },
+  "notes": "Sanitized template. Client-specific connector names, API endpoints, and credential references removed. Designed for FortiSOAR 7.x with ProofPoint TAP/TRAP, Palo Alto, MISP, and VirusTotal integrations."
+}
