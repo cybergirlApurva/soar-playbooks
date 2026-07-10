@@ -2,8 +2,6 @@
 
 Production-grade **FortiSOAR automation playbook templates** for enterprise SOC operations, including Python helper scripts for core enrichment and decision logic. All playbooks are sanitized — no client-specific data, credentials, or environment identifiers.
 
-These playbooks were developed and operationalized across 20,000+ endpoint environments, contributing to a **50% reduction in MTTD/MTTR** and **~85–95% automation rate** per incident type.
-
 ---
 
 ## Playbook Index
@@ -113,7 +111,7 @@ This playbook tracked 500+ CVEs monthly and maintained a 90%+ P1 remediation rat
 
 | Category | Tools |
 |----------|-------|
-| SOAR | FortiSOAR 7.x |
+| SOAR | FortiSOAR 7.x (adaptable to XSOAR, Splunk SOAR) |
 | EDR | CrowdStrike Falcon, Cortex XDR |
 | Email Security | ProofPoint TAP / TRAP |
 | Threat Intel | MISP, AlienVault OTX, VirusTotal, SOC Radar |
@@ -140,7 +138,7 @@ No external dependencies required for standalone execution. Production deploymen
 
 ## Background
 
-Playbooks developed and operationalized during 7 years of enterprise SOC operations. Key outcomes these playbooks contributed to: 50% MTTD/MTTR reduction, 40% phishing incident reduction, 90% critical CVE remediation rate. All templates sanitized for public sharing.
+Playbook templates reflect automation patterns from enterprise SOC environments and GWU cybersecurity coursework. Logic is portable across FortiSOAR, XSOAR, and Splunk SOAR. All templates sanitized for public sharing — no client data or credentials included.
 
 ---
 
